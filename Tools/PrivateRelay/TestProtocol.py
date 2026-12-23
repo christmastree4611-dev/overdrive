@@ -65,6 +65,8 @@ def test(url):
         first, code1 = host()
         second, code2 = host()
         assert code1 != code2
+        for sock in (first, second):
+            sock.send(bytes((0, 0, 123, 7)))
         ticket = uuid.uuid4().hex
         guest1 = join(code1, ticket)
         guest2 = join(code2, ticket)
@@ -85,7 +87,8 @@ def test(url):
         route(first, replacement, 1, 0, 0x66)
         print("PASS reconnect, full room rejection and replacement at capacity")
 
-        first.close()
+        first.send(bytes((0, 0, 123, 6)))
+        closed(first)
         closed(replacement)
         join(code1, result=3)
         join("00000000", result=3)

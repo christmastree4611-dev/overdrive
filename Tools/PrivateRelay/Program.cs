@@ -82,14 +82,17 @@ app.MapGet("/overdrive",async context => {
     try {
         using var socket=await context.WebSockets.AcceptWebSocketAsync(protocol);
         using var io=CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
-        using var stop=CancellationTokenSource.CreateLinkedTokenSource(app.Lifetime.ApplicationStopping,peer.Stop.Token);
+        // A proxy can keep the TCP stream open after a player vanishes.
+        // Ordinary input, snapshots or a small lobby pulse renew this lease.
+        using var quiet=new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        using var stop=CancellationTokenSource.CreateLinkedTokenSource(app.Lifetime.ApplicationStopping,peer.Stop.Token,quiet.Token);
         // Write the ack before draining any queued traffic. Rejoining drivers
         // can already be receiving snapshots from the previous connection.
         byte[] ack=[0,0,0x7B,(byte)(host?1:2)];
         if(host)ack=[..ack,..Encoding.ASCII.GetBytes(code)];
         await socket.SendAsync(ack.AsMemory(),WebSocketMessageType.Binary,true,io.Token);
         var write=peer.Send(socket,io.Token,stop.Token);
-        var read=peer.Consume(socket,room,io.Token);
+        var read=peer.Consume(socket,room,io.Token,quiet);
         await Task.WhenAny(read,write,Task.Delay(Timeout.Infinite,stop.Token));
         // Cancelling a pending WebSocket receive aborts the stream. Stop only
         // the writer queue, finish its pending frame, then send a real close
@@ -221,7 +224,7 @@ sealed class Peer(ushort id,string ticket) {
             }
         } catch(OperationCanceledException) when(stop.IsCancellationRequested) {}
     }
-    public async Task Consume(WebSocket socket,Room room,CancellationToken ct) {
+    public async Task Consume(WebSocket socket,Room room,CancellationToken ct,CancellationTokenSource quiet) {
         var buffer=new byte[1402];
         var epoch=Environment.TickCount64;
         int limit=0;
@@ -236,7 +239,13 @@ sealed class Peer(ushort id,string ticket) {
             }while(!frame.EndOfMessage);
             long now=Environment.TickCount64;
             if(now-epoch>=1000){epoch=now;limit=0;}
-            if(++limit>(Id==0?4800:160)||n<10||!room.Route(this,buffer.AsSpan(0,n).ToArray()))return;
+            if(++limit>(Id==0?4800:160))return;
+            quiet.CancelAfter(TimeSpan.FromSeconds(20));
+            if(n==4&&buffer[0]==0&&buffer[1]==0&&buffer[2]==0x7B){
+                if(buffer[3]==7)continue; // Idle lobby pulse.
+                if(buffer[3]==6)return;   // Explicit departure.
+            }
+            if(n<10||!room.Route(this,buffer.AsSpan(0,n).ToArray()))return;
         }
     }
 }
