@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "title": "Sunrise Highline",
+  "description": "A rolling sky loop and a raised finish overlooking the runway.",
+  "startVehicle": "apex",
+  "origin": [-1700,-250,245],
+  "yaw": 4,
+  "components": [
+    {"component": "road", "length": 195, "width": 22},
+    {"component": "boostpad", "length": 65, "width": 22},
+    {"component": "loop", "length": 335, "width": 22},
+    {"component": "road", "length": 150, "width": 22},
+    {"component": "turn", "angle": 32, "length": 330, "width": 22, "bank": 20},
+    {"component": "road", "length": 184, "width": 22, "transform": "arrow"},
+    {"component": "ramp", "angle": 16, "length": 200, "width": 22},
+    {"component": "platform", "length": 280, "width": 22}
+  ]
+}

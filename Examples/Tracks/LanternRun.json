@@ -1,0 +1,16 @@
+{"title":"Harbor Lanterns","group":1,"vehicle":"sextant","description":"A banked oval above the marina. Chase the lane lit by teal arches.","mode":0,"laps":3,"closed":true,"origin":[-1120,-1520,147],"parts":[
+    {"type":"Straight","length":340,"width":25,"angle":0,"bank":0,"objects":[{"type":"Arch","at":0.08,"side":0,"color":"Aqua"},
+    {"type":"Flags","at":0.26,"side":-12.8,"color":"Aqua"},
+    {"type":"Flags","at":0.26,"side":12.8,"color":"Aqua"},
+    {"type":"Beacon","at":0.76,"side":-12.5,"color":"Aqua"},
+    {"type":"Beacon","at":0.76,"side":12.5,"color":"Aqua"}]},
+    {"type":"Bezier","length":238.761,"width":25,"angle":0,"bank":25,"handles":[[83.947,0,0],[152,68.053,0],[152,152,0]]},
+    {"type":"Bezier","length":238.761,"width":25,"angle":0,"bank":25,"handles":[[83.947,0,0],[152,68.053,0],[152,152,0]]},
+    {"type":"Straight","length":340,"width":25,"angle":0,"bank":0,"objects":[{"type":"Arch","at":0.08,"side":0,"color":"Cherry"},
+    {"type":"Flags","at":0.26,"side":-12.8,"color":"Cherry"},
+    {"type":"Flags","at":0.26,"side":12.8,"color":"Cherry"},
+    {"type":"Beacon","at":0.76,"side":-12.5,"color":"Cherry"},
+    {"type":"Beacon","at":0.76,"side":12.5,"color":"Cherry"},
+    {"type":"Boost","at":0.51,"side":0,"color":"Gold","scale":1.4}]},
+    {"type":"Bezier","length":238.761,"width":25,"angle":0,"bank":25,"handles":[[83.947,0,0],[152,68.053,0],[152,152,0]]},
+    {"type":"Bezier","length":238.761,"width":25,"angle":0,"bank":25,"handles":[[83.947,0,0],[152,68.053,0],[152,152,0]]}],"version":2}

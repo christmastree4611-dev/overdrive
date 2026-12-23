@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "title": "Harbour Mile",
+  "description": "A straight pursuit along the waterfront with a final bike leg.",
+  "vehicle": "apex",
+  "metresPerUnit": 0.01,
+  "yUp": true,
+  "flipY": true,
+  "origin": [-210000,405,60000],
+  "checkpoints": [
+    {"position": [0,0,0], "radius": 1800, "rotation": [0,0,0]},
+    {"position": [42000,0,0], "radius": 1700},
+    {"position": [85000,0,0], "radius": 1800, "transform": "talon"},
+    {"position": [132000,0,0], "radius": 1700},
+    {"position": [165000,0,0], "radius": 1700}
+  ]
+}

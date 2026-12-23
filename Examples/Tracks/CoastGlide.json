@@ -1,0 +1,23 @@
+{
+  "version": 3,
+  "title": "Coast Glide",
+  "description": "Roll through the coloured gates, level out and launch a jet wingsuit down the coast.",
+  "vehicle": "panache",
+  "mode": 1,
+  "tag": "airshow",
+  "gates": [
+    { "position": [-2540, -1650, 250], "radius": 62, "rotation": [0, 0, 0] },
+    { "position": [-2150, -1650, 250], "radius": 58, "bankTarget": 0 },
+    { "position": [-1580, -1650, 250], "radius": 62, "bankTarget": 45 },
+    { "position": [-1020, -1650, 250], "radius": 58, "bankTarget": 0 },
+    { "position": [-470, -1650, 250], "radius": 62, "bankTarget": -45 },
+    { "position": [150, -1650, 250], "radius": 54, "bankTarget": 0 },
+    { "position": [590, -1650, 250], "radius": 48, "vehicle": "vesper", "launch": [51, 0] },
+    [820, -1650, 202, 42],
+    [1020, -1610, 156, 41],
+    [1210, -1530, 116, 36],
+    [1400, -1470, 81, 36],
+    [1630, -1460, 48, 36],
+    [1920, -1540, 35, 40]
+  ]
+}
