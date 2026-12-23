@@ -97,6 +97,11 @@ app.MapGet("/overdrive",async context => {
         stop.Cancel();
         io.CancelAfter(TimeSpan.FromSeconds(2));
         await write;
+        // Some reverse proxies don't forward server-initiated close frames
+        // promptly. Tell the game to close its own socket as well. Game
+        // datagrams are at least 10 bytes, so no other driver can send this.
+        if(socket.State == WebSocketState.Open)
+            await socket.SendAsync(new byte[]{0,0,0x7B,5}.AsMemory(),WebSocketMessageType.Binary,true,io.Token);
         if(socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
             await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure,"",io.Token);
         await read;

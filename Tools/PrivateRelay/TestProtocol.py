@@ -37,7 +37,14 @@ def test(url):
             assert re.fullmatch("[A-HJ-NP-Z2-9]{8}", code)
             return sock, code
 
-        def closed(sock):
+        def closed(sock, *, denied=False):
+            if not denied:
+                assert sock.recv(timeout=5) == bytes((0, 0, 123, 5))
+            # Match the game, which closes its end on a terminal message.
+            # Proxies can hold a server-initiated close after forwarding data.
+            if url.startswith("wss:"):
+                sock.close()
+                return
             try:
                 sock.recv(timeout=5)
             except ConnectionClosedOK:
@@ -48,7 +55,7 @@ def test(url):
             sock, ack = open_socket("JOIN-" + code, seat or uuid.uuid4().hex)
             assert ack == bytes((0, 0, 123, result))
             if result != 2:
-                closed(sock)
+                closed(sock, denied=True)
             return sock
 
         def route(sender, recipient, to, source, value):
