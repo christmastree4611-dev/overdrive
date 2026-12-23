@@ -1,0 +1,242 @@
+using System.Buffers.Binary;
+using Microsoft.AspNetCore.RateLimiting;
+using System.Net;
+using System.Net.WebSockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading.Channels;
+
+// A room exists only while its host is online. The host runs the simulation.
+// A guest can address only the host. A host can address only current guests.
+var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { Args = [] });
+builder.Logging.ClearProviders();
+builder.WebHost.UseKestrelHttpsConfiguration();
+string? announced = Environment.GetEnvironmentVariable("OD_RELAY_PUBLIC");
+string? certificate = Environment.GetEnvironmentVariable("OD_RELAY_PFX");
+string? password = Environment.GetEnvironmentVariable("OD_RELAY_PFX_PASSWORD");
+bool proxy = Environment.GetEnvironmentVariable("OD_RELAY_PROXY")=="1";
+bool test = Environment.GetEnvironmentVariable("OD_RELAY_LEGACY_TEST")=="1";
+string? portSetting = Environment.GetEnvironmentVariable("OD_RELAY_PORT") ??
+                     (proxy ? Environment.GetEnvironmentVariable("PORT") : null);
+int port = int.TryParse(portSetting,out var configured) ? configured : (proxy?10000:35801);
+if(port is <1024 or >65535)throw new InvalidOperationException("Choose an unprivileged OD_RELAY_PORT.");
+bool remote = !string.IsNullOrWhiteSpace(announced);
+if(test && (proxy || remote))throw new InvalidOperationException("Legacy test invites require loopback.");
+if(remote && (!Uri.TryCreate(announced,UriKind.Absolute,out var address) || address.Scheme!="wss" ||
+    address.UserInfo.Length!=0 || address.Query.Length!=0 || address.Fragment.Length!=0 || address.AbsolutePath!="/overdrive"))
+    throw new InvalidOperationException("OD_RELAY_PUBLIC must be a wss:// endpoint ending in /overdrive.");
+if(!remote && !string.IsNullOrEmpty(certificate))
+    throw new InvalidOperationException("Set OD_RELAY_PUBLIC when using a certificate.");
+builder.WebHost.ConfigureKestrel(k => {
+    k.AddServerHeader=false;
+    k.Limits.MaxConcurrentConnections=64;
+    k.Limits.MaxConcurrentUpgradedConnections=256;
+    k.Limits.RequestHeadersTimeout=TimeSpan.FromSeconds(6);
+    k.Limits.MaxRequestBodySize=1024;
+    if(remote && !string.IsNullOrEmpty(certificate))
+        k.Listen(IPAddress.Any,port,end => end.UseHttps(certificate,password));
+    else k.Listen(proxy ? IPAddress.Any : IPAddress.Loopback,port);
+});
+// Bound aggregate handshake work even behind a proxy that masks client IPs.
+builder.Services.AddRateLimiter(limits => {
+    limits.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    limits.AddTokenBucketLimiter("handshakes",options => {
+        options.TokenLimit=96;
+        options.TokensPerPeriod=12;
+        options.ReplenishmentPeriod=TimeSpan.FromSeconds(1);
+        options.QueueLimit=0;
+    });
+});
+var app=builder.Build();
+var rooms=new RoomDirectory();
+var legacy=new Room();
+var hostKey=Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
+var guestKey=Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
+bool Matches(string input,string target) => input.Length==55 && CryptographicOperations.FixedTimeEquals(
+    Encoding.ASCII.GetBytes(input), Encoding.ASCII.GetBytes("Bearer "+target));
+const string protocol="aurora-drive-v1";
+app.UseRouting();
+app.UseRateLimiter();
+app.UseWebSockets(new WebSocketOptions{KeepAliveInterval=TimeSpan.FromSeconds(15)});
+app.MapGet("/healthz",()=>Results.Text("Overdrive rooms ready"));
+app.MapGet("/overdrive",async context => {
+    var auth=context.Request.Headers.Authorization.ToString();
+    bool old=test&&(Matches(auth,hostKey)||Matches(auth,guestKey));
+    bool host=old?Matches(auth,hostKey):auth=="Bearer CREATE";
+    const string join="Bearer JOIN-";
+    if(!context.WebSockets.IsWebSocketRequest ||
+        !context.WebSockets.WebSocketRequestedProtocols.Contains(protocol) ||
+        (!old&&!host&&!auth.StartsWith(join,StringComparison.Ordinal))) {
+        context.Response.StatusCode=404;
+        return;
+    }
+    if(old&&!host){
+        try {await legacy.HostPresent().WaitAsync(TimeSpan.FromSeconds(5),context.RequestAborted);}
+        catch(TimeoutException){context.Response.StatusCode=409;return;}
+        catch(OperationCanceledException){return;}
+    }
+    var rider=context.Request.Headers["X-Aurora-Driver"].ToString();
+    if(!host&&!Guid.TryParseExact(rider,"N",out _)){context.Response.StatusCode=400;return;}
+    string code=host||old?"":auth[join.Length..];
+    Room? room=old?legacy:host?rooms.Create(out code):rooms.Find(code);
+    var peer=room?.Reserve(host,rider);
+    if(peer==null) {
+        if(old){context.Response.StatusCode=409;return;}
+        // Error frames let games distinguish an expired code from a full session.
+        byte reason=!host&&room==null?(byte)3:(byte)4;
+        using var brief=CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
+        brief.CancelAfter(TimeSpan.FromSeconds(2));
+        try {
+            using var denied=await context.WebSockets.AcceptWebSocketAsync(protocol);
+            await denied.SendAsync(new byte[]{0,0,0x7B,reason}.AsMemory(),WebSocketMessageType.Binary,true,brief.Token);
+            await denied.CloseOutputAsync(WebSocketCloseStatus.NormalClosure,"",brief.Token);
+        } catch(Exception e) when(e is OperationCanceledException or WebSocketException or IOException) {}
+        return;
+    }
+    try {
+        using var socket=await context.WebSockets.AcceptWebSocketAsync(protocol);
+        using var timeout=CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted,app.Lifetime.ApplicationStopping,peer.Stop.Token);
+        // Write the ack before draining any queued traffic. Rejoining drivers
+        // can already be receiving snapshots from the previous connection.
+        byte[] ack=[0,0,0x7B,(byte)(host?1:2)];
+        if(host&&!old)ack=[..ack,..Encoding.ASCII.GetBytes(code)];
+        await socket.SendAsync(ack.AsMemory(),WebSocketMessageType.Binary,true,timeout.Token);
+        var write=peer.Send(socket,timeout.Token);
+        var read=peer.Consume(socket,room!,timeout.Token);
+        await Task.WhenAny(read,write);
+        timeout.Cancel();
+        await Task.WhenAll(read,write);
+    } catch(Exception e) when(e is OperationCanceledException or WebSocketException or IOException) {
+        // An unplugged client leaves the same way as a clean close.
+    } finally {
+        if(host&&!old)rooms.Forget(code);
+        room!.Remove(peer);
+    }
+}).RequireRateLimiting("handshakes");
+app.Lifetime.ApplicationStarted.Register(() => {
+    Console.WriteLine($"Overdrive rooms ready on port {port}.");
+    if(test) {
+        // Captured by the original isolated integration test only.
+        string url=$"ws://127.0.0.1:{port}/overdrive";
+        Console.WriteLine("Test mode, loopback only.");
+        Console.WriteLine($"Host   {url}#H{hostKey}.{guestKey}");
+        Console.WriteLine($"Guest  {url}#G{guestKey}");
+        Console.WriteLine("Stop the test process to discard invites.");
+    }
+});
+await app.RunAsync();
+
+sealed class RoomDirectory {
+    const string Alphabet="ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    private readonly Dictionary<string,Room> live=new(StringComparer.Ordinal);
+    public Room? Create(out string code) {
+        lock(live) {
+            code="";
+            if(live.Count>=64)return null;
+            do code=RandomNumberGenerator.GetString(Alphabet,8);
+            while(live.ContainsKey(code));
+            return live[code]=new Room();
+        }
+    }
+    public Room? Find(string code) {
+        if(code.Length!=8)return null;
+        lock(live)return live.GetValueOrDefault(code);
+    }
+    public void Forget(string code) {
+        lock(live)live.Remove(code);
+    }
+}
+
+sealed class Room {
+    private readonly object gate=new();
+    private readonly Dictionary<ushort,Peer> peers=new();
+    private ushort next=1;
+    private TaskCompletionSource ready=new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public Task HostPresent(){lock(gate)return ready.Task;}
+    // Guest credentials identify a room. A separate opaque, memory-only
+    // seat ticket allows a brief network interruption without replacing a car.
+    private readonly Dictionary<string,(ushort Id,long Expires)> parked=new();
+    public Peer? Reserve(bool host,string ticket) {
+        lock(gate) {
+            if(host ? peers.Count!=0 : !peers.ContainsKey(0))return null;
+            ushort id=0;
+            if(!host) {
+                long now=Environment.TickCount64;
+                foreach(var expired in parked.Where(e=>e.Value.Expires<now).ToArray())parked.Remove(expired.Key);
+                var active=peers.Values.FirstOrDefault(p=>p.Id>0&&p.Ticket==ticket);
+                if(active!=null) {
+                    id=active.Id;
+                    peers.Remove(id);
+                    active.Stop.Cancel();
+                } else if(parked.Remove(ticket,out var seat)) {
+                    id=seat.Id;
+                } else {
+                    if(peers.Count+parked.Count>=16)return null;
+                    while(next==0||peers.ContainsKey(next)||parked.Any(kv=>kv.Value.Id==next))next++;
+                    id=next++;
+                }
+            }
+            var p=new Peer(id,ticket);
+            peers.Add(id,p);
+            if(host)ready.TrySetResult();
+            return p;
+        }
+    }
+    public void Remove(Peer p) {
+        Peer[] kick=[];
+        lock(gate){
+            if(peers.GetValueOrDefault(p.Id)!=p)return;
+            peers.Remove(p.Id);
+            if(p.Id==0){
+                ready=new(TaskCreationOptions.RunContinuationsAsynchronously);
+                kick=peers.Values.ToArray();peers.Clear();parked.Clear();
+            } else if(parked.Count<32) {
+                parked[p.Ticket]=(p.Id,Environment.TickCount64+7000);
+            }
+        }
+        foreach(var guest in kick)guest.Stop.Cancel();
+    }
+    public bool Route(Peer from,byte[] packet) {
+        ushort to=BinaryPrimitives.ReadUInt16LittleEndian(packet);
+        if((from.Id==0)==(to==0))return false;
+        lock(gate){
+            if(peers.GetValueOrDefault(from.Id)!=from)return false;
+            if(peers.TryGetValue(to,out var other)) {
+                BinaryPrimitives.WriteUInt16LittleEndian(packet,from.Id);
+                other.Post(packet);
+            }
+        }
+        return true;
+    }
+}
+sealed class Peer(ushort id,string ticket) {
+    public readonly string Ticket=ticket;
+    public readonly ushort Id=id;
+    public readonly CancellationTokenSource Stop=new();
+    private readonly Channel<byte[]> outgoing=Channel.CreateBounded<byte[]>(new BoundedChannelOptions(id==0?256:96){
+        FullMode=BoundedChannelFullMode.DropOldest,SingleReader=true
+    });
+    public void Post(byte[] data) => outgoing.Writer.TryWrite(data);
+    public async Task Send(WebSocket socket,CancellationToken ct) {
+        await foreach(var packet in outgoing.Reader.ReadAllAsync(ct))
+            await socket.SendAsync(packet.AsMemory(),WebSocketMessageType.Binary,true,ct);
+    }
+    public async Task Consume(WebSocket socket,Room room,CancellationToken ct) {
+        var buffer=new byte[1402];
+        var epoch=Environment.TickCount64;
+        int limit=0;
+        while(socket.State==WebSocketState.Open) {
+            int n=0;
+            ValueWebSocketReceiveResult frame;
+            do {
+                if(n==buffer.Length)return;
+                frame=await socket.ReceiveAsync(buffer.AsMemory(n),ct);
+                if(frame.MessageType!=WebSocketMessageType.Binary || frame.Count==0)return;
+                n+=frame.Count;
+            }while(!frame.EndOfMessage);
+            long now=Environment.TickCount64;
+            if(now-epoch>=1000){epoch=now;limit=0;}
+            if(++limit>(Id==0?4800:160)||n<10||!room.Route(this,buffer.AsSpan(0,n).ToArray()))return;
+        }
+    }
+}
