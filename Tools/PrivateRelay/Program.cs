@@ -15,13 +15,11 @@ string? announced = Environment.GetEnvironmentVariable("OD_RELAY_PUBLIC");
 string? certificate = Environment.GetEnvironmentVariable("OD_RELAY_PFX");
 string? password = Environment.GetEnvironmentVariable("OD_RELAY_PFX_PASSWORD");
 bool proxy = Environment.GetEnvironmentVariable("OD_RELAY_PROXY")=="1";
-bool test = Environment.GetEnvironmentVariable("OD_RELAY_LEGACY_TEST")=="1";
 string? portSetting = Environment.GetEnvironmentVariable("OD_RELAY_PORT") ??
                      (proxy ? Environment.GetEnvironmentVariable("PORT") : null);
 int port = int.TryParse(portSetting,out var configured) ? configured : (proxy?10000:35801);
 if(port is <1024 or >65535)throw new InvalidOperationException("Choose an unprivileged OD_RELAY_PORT.");
 bool remote = !string.IsNullOrWhiteSpace(announced);
-if(test && (proxy || remote))throw new InvalidOperationException("Legacy test invites require loopback.");
 if(remote && (!Uri.TryCreate(announced,UriKind.Absolute,out var address) || address.Scheme!="wss" ||
     address.UserInfo.Length!=0 || address.Query.Length!=0 || address.Fragment.Length!=0 || address.AbsolutePath!="/overdrive"))
     throw new InvalidOperationException("OD_RELAY_PUBLIC must be a wss:// endpoint ending in /overdrive.");
@@ -49,11 +47,6 @@ builder.Services.AddRateLimiter(limits => {
 });
 var app=builder.Build();
 var rooms=new RoomDirectory();
-var legacy=new Room();
-var hostKey=Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
-var guestKey=Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
-bool Matches(string input,string target) => input.Length==55 && CryptographicOperations.FixedTimeEquals(
-    Encoding.ASCII.GetBytes(input), Encoding.ASCII.GetBytes("Bearer "+target));
 const string protocol="aurora-drive-v1";
 app.UseRouting();
 app.UseRateLimiter();
@@ -61,27 +54,20 @@ app.UseWebSockets(new WebSocketOptions{KeepAliveInterval=TimeSpan.FromSeconds(15
 app.MapGet("/healthz",()=>Results.Text("Overdrive rooms ready"));
 app.MapGet("/overdrive",async context => {
     var auth=context.Request.Headers.Authorization.ToString();
-    bool old=test&&(Matches(auth,hostKey)||Matches(auth,guestKey));
-    bool host=old?Matches(auth,hostKey):auth=="Bearer CREATE";
+    bool host=auth=="Bearer CREATE";
     const string join="Bearer JOIN-";
     if(!context.WebSockets.IsWebSocketRequest ||
         !context.WebSockets.WebSocketRequestedProtocols.Contains(protocol) ||
-        (!old&&!host&&!auth.StartsWith(join,StringComparison.Ordinal))) {
+        (!host&&!auth.StartsWith(join,StringComparison.Ordinal))) {
         context.Response.StatusCode=404;
         return;
     }
-    if(old&&!host){
-        try {await legacy.HostPresent().WaitAsync(TimeSpan.FromSeconds(5),context.RequestAborted);}
-        catch(TimeoutException){context.Response.StatusCode=409;return;}
-        catch(OperationCanceledException){return;}
-    }
     var rider=context.Request.Headers["X-Aurora-Driver"].ToString();
     if(!host&&!Guid.TryParseExact(rider,"N",out _)){context.Response.StatusCode=400;return;}
-    string code=host||old?"":auth[join.Length..];
-    Room? room=old?legacy:host?rooms.Create(out code):rooms.Find(code);
+    string code=host?"":auth[join.Length..];
+    Room? room=host?rooms.Create(out code):rooms.Find(code);
     var peer=room?.Reserve(host,rider);
-    if(peer==null) {
-        if(old){context.Response.StatusCode=409;return;}
+    if(room==null||peer==null) {
         // Error frames let games distinguish an expired code from a full session.
         byte reason=!host&&room==null?(byte)3:(byte)4;
         using var brief=CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
@@ -89,40 +75,41 @@ app.MapGet("/overdrive",async context => {
         try {
             using var denied=await context.WebSockets.AcceptWebSocketAsync(protocol);
             await denied.SendAsync(new byte[]{0,0,0x7B,reason}.AsMemory(),WebSocketMessageType.Binary,true,brief.Token);
-            await denied.CloseOutputAsync(WebSocketCloseStatus.NormalClosure,"",brief.Token);
+            await denied.CloseAsync(WebSocketCloseStatus.NormalClosure,"",brief.Token);
         } catch(Exception e) when(e is OperationCanceledException or WebSocketException or IOException) {}
         return;
     }
     try {
         using var socket=await context.WebSockets.AcceptWebSocketAsync(protocol);
-        using var timeout=CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted,app.Lifetime.ApplicationStopping,peer.Stop.Token);
+        using var io=CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
+        using var stop=CancellationTokenSource.CreateLinkedTokenSource(app.Lifetime.ApplicationStopping,peer.Stop.Token);
         // Write the ack before draining any queued traffic. Rejoining drivers
         // can already be receiving snapshots from the previous connection.
         byte[] ack=[0,0,0x7B,(byte)(host?1:2)];
-        if(host&&!old)ack=[..ack,..Encoding.ASCII.GetBytes(code)];
-        await socket.SendAsync(ack.AsMemory(),WebSocketMessageType.Binary,true,timeout.Token);
-        var write=peer.Send(socket,timeout.Token);
-        var read=peer.Consume(socket,room!,timeout.Token);
-        await Task.WhenAny(read,write);
-        timeout.Cancel();
-        await Task.WhenAll(read,write);
+        if(host)ack=[..ack,..Encoding.ASCII.GetBytes(code)];
+        await socket.SendAsync(ack.AsMemory(),WebSocketMessageType.Binary,true,io.Token);
+        var write=peer.Send(socket,io.Token,stop.Token);
+        var read=peer.Consume(socket,room,io.Token);
+        await Task.WhenAny(read,write,Task.Delay(Timeout.Infinite,stop.Token));
+        // Cancelling a pending WebSocket receive aborts the stream. Stop only
+        // the writer queue, finish its pending frame, then send a real close
+        // through the proxy. Bound the wait for the other side's close reply.
+        stop.Cancel();
+        io.CancelAfter(TimeSpan.FromSeconds(2));
+        await write;
+        if(socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
+            await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure,"",io.Token);
+        await read;
     } catch(Exception e) when(e is OperationCanceledException or WebSocketException or IOException) {
         // An unplugged client leaves the same way as a clean close.
     } finally {
-        if(host&&!old)rooms.Forget(code);
-        room!.Remove(peer);
+        if(host)rooms.Forget(code);
+        room.Remove(peer);
+        peer.Stop.Dispose();
     }
 }).RequireRateLimiting("handshakes");
 app.Lifetime.ApplicationStarted.Register(() => {
     Console.WriteLine($"Overdrive rooms ready on port {port}.");
-    if(test) {
-        // Captured by the original isolated integration test only.
-        string url=$"ws://127.0.0.1:{port}/overdrive";
-        Console.WriteLine("Test mode, loopback only.");
-        Console.WriteLine($"Host   {url}#H{hostKey}.{guestKey}");
-        Console.WriteLine($"Guest  {url}#G{guestKey}");
-        Console.WriteLine("Stop the test process to discard invites.");
-    }
 });
 await app.RunAsync();
 
@@ -151,9 +138,7 @@ sealed class Room {
     private readonly object gate=new();
     private readonly Dictionary<ushort,Peer> peers=new();
     private ushort next=1;
-    private TaskCompletionSource ready=new(TaskCreationOptions.RunContinuationsAsynchronously);
-    public Task HostPresent(){lock(gate)return ready.Task;}
-    // Guest credentials identify a room. A separate opaque, memory-only
+    // A code identifies a room. A separate opaque, memory-only
     // seat ticket allows a brief network interruption without replacing a car.
     private readonly Dictionary<string,(ushort Id,long Expires)> parked=new();
     public Peer? Reserve(bool host,string ticket) {
@@ -178,7 +163,11 @@ sealed class Room {
             }
             var p=new Peer(id,ticket);
             peers.Add(id,p);
-            if(host)ready.TrySetResult();
+            if(host) {
+                // Allow a host time to invite friends without retaining an
+                // unoccupied room indefinitely after a lost connection.
+                p.Stop.CancelAfter(TimeSpan.FromMinutes(30));
+            }else if(peers.Count==2)peers[0].Stop.CancelAfter(Timeout.Infinite);
             return p;
         }
     }
@@ -188,13 +177,15 @@ sealed class Room {
             if(peers.GetValueOrDefault(p.Id)!=p)return;
             peers.Remove(p.Id);
             if(p.Id==0){
-                ready=new(TaskCreationOptions.RunContinuationsAsynchronously);
                 kick=peers.Values.ToArray();peers.Clear();parked.Clear();
-            } else if(parked.Count<32) {
+            } else {
                 parked[p.Ticket]=(p.Id,Environment.TickCount64+7000);
+                if(peers.Count==1)peers[0].Stop.CancelAfter(TimeSpan.FromMinutes(30));
             }
+            // Signal before releasing the lock so a disconnected guest
+            // cannot dispose its cancellation source ahead of this loop.
+            foreach(var guest in kick)guest.Stop.Cancel();
         }
-        foreach(var guest in kick)guest.Stop.Cancel();
     }
     public bool Route(Peer from,byte[] packet) {
         ushort to=BinaryPrimitives.ReadUInt16LittleEndian(packet);
@@ -217,9 +208,13 @@ sealed class Peer(ushort id,string ticket) {
         FullMode=BoundedChannelFullMode.DropOldest,SingleReader=true
     });
     public void Post(byte[] data) => outgoing.Writer.TryWrite(data);
-    public async Task Send(WebSocket socket,CancellationToken ct) {
-        await foreach(var packet in outgoing.Reader.ReadAllAsync(ct))
-            await socket.SendAsync(packet.AsMemory(),WebSocketMessageType.Binary,true,ct);
+    public async Task Send(WebSocket socket,CancellationToken io,CancellationToken stop) {
+        try {
+            await foreach(var packet in outgoing.Reader.ReadAllAsync(stop)) {
+                if(stop.IsCancellationRequested)return;
+                await socket.SendAsync(packet.AsMemory(),WebSocketMessageType.Binary,true,io);
+            }
+        } catch(OperationCanceledException) when(stop.IsCancellationRequested) {}
     }
     public async Task Consume(WebSocket socket,Room room,CancellationToken ct) {
         var buffer=new byte[1402];
